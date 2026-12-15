@@ -1,4 +1,4 @@
-# Build a self-contained, relocatable package of music-remover.
+﻿# Build a self-contained, relocatable package of music-remover.
 #
 # Produces dist/music-remover/ containing the exe, the OpenVINO runtime DLLs (incl. the
 # Arc GPU plugin), and the model. Drop that whole folder anywhere on the PC and run
@@ -77,7 +77,7 @@ Run from anywhere:
   music-remover.exe https://youtu.be/<id> --mode audio --audio-format mp3
 
 Requires ffmpeg and yt-dlp on PATH, and an Intel GPU driver.
-The compiled-model cache is created here as ov_cache\ on first run (fast subsequent launches).
+Pass --cache-dir ov_cache to persist the compiled model cache if first-run startup is cold.
 "@ | Set-Content (Join-Path $dist "README.txt")
 
 $size = (Get-ChildItem $dist -Recurse | Measure-Object Length -Sum).Sum / 1MB

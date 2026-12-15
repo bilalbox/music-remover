@@ -20,8 +20,8 @@ use anyhow::{Context, Result};
 use num_complex::Complex32;
 use openvino::{Core, DeviceType, ElementType, RwPropertyKey, Shape, Tensor};
 
-use crate::stems::{StemSet, Stereo, SAMPLE_RATE};
-use crate::stft::{reflect_pad, Stft};
+use crate::stems::{SAMPLE_RATE, StemSet, Stereo};
+use crate::stft::{Stft, reflect_pad};
 
 const SR: usize = SAMPLE_RATE as usize;
 const SEGMENT: usize = 382788; // int((217/25) * 44100), the DnR training length
@@ -57,10 +57,45 @@ fn std_unbiased(x: &[f32], m: f32) -> f32 {
 
 pub struct Demucs {
     core: Core,
+    device: String,
     // CompiledModel + InferRequest own independent C handles; keep both alive.
     _compiled: openvino::CompiledModel,
     req: openvino::InferRequest,
     stft: Stft,
+}
+
+/// Pick the target OpenVINO device. `"AUTO"` (case-insensitive) prefers `"GPU"` when
+/// present in `available` (matching `"GPU"` or `"GPU.*"`), otherwise falls back to
+/// `"CPU"`. Any explicit device name is returned unchanged so invalid/missing explicit
+/// devices fail fast.
+pub fn select_device(requested: &str, available: &[String]) -> String {
+    if requested.eq_ignore_ascii_case("auto") {
+        let has_gpu = available
+            .iter()
+            .any(|d| d == "GPU" || d.starts_with("GPU."));
+        if has_gpu {
+            "GPU".to_string()
+        } else {
+            "CPU".to_string()
+        }
+    } else {
+        requested.to_string()
+    }
+}
+
+#[allow(deprecated)] // GNA variant is deprecated upstream but the match must be exhaustive
+fn device_names(core: &Core) -> Result<Vec<String>> {
+    Ok(core
+        .available_devices()?
+        .iter()
+        .map(|d| match d {
+            DeviceType::CPU => "CPU".to_string(),
+            DeviceType::GPU => "GPU".to_string(),
+            DeviceType::NPU => "NPU".to_string(),
+            DeviceType::GNA => "GNA".to_string(),
+            DeviceType::Other(s) => s.to_string(),
+        })
+        .collect())
 }
 
 fn pick_device(s: &str) -> DeviceType<'static> {
@@ -79,12 +114,13 @@ impl Demucs {
         let xml = xml.to_string_lossy().into_owned();
         let bin = bin.to_string_lossy().into_owned();
         let mut core = Core::new().context("Core::new")?;
+        let available = device_names(&core)?;
+        let resolved = select_device(device, &available);
 
         // Persist the device-compiled graph so subsequent runs skip the JIT compile.
         if let Some(cd) = cache_dir {
             let _ = std::fs::create_dir_all(cd);
-            if let Err(e) =
-                core.set_property(&pick_device(device), &RwPropertyKey::CacheDir, cd)
+            if let Err(e) = core.set_property(&pick_device(&resolved), &RwPropertyKey::CacheDir, cd)
             {
                 eprintln!("warning: could not enable model cache at {cd}: {e}");
             }
@@ -94,31 +130,26 @@ impl Demucs {
             .read_model_from_file(&xml, &bin)
             .context("read_model_from_file")?;
         let mut compiled = core
-            .compile_model(&model, pick_device(device))
-            .with_context(|| format!("compile_model on {device}"))?;
-        let req = compiled.create_infer_request().context("create_infer_request")?;
+            .compile_model(&model, pick_device(&resolved))
+            .with_context(|| format!("compile_model on {resolved}"))?;
+        let req = compiled
+            .create_infer_request()
+            .context("create_infer_request")?;
         Ok(Self {
             core,
+            device: resolved,
             _compiled: compiled,
             req,
             stft: Stft::new(NFFT, HOP),
         })
     }
 
-    #[allow(deprecated)] // GNA variant is deprecated upstream but the match must be exhaustive
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
     pub fn available_devices(&self) -> Result<Vec<String>> {
-        Ok(self
-            .core
-            .available_devices()?
-            .iter()
-            .map(|d| match d {
-                DeviceType::CPU => "CPU".to_string(),
-                DeviceType::GPU => "GPU".to_string(),
-                DeviceType::NPU => "NPU".to_string(),
-                DeviceType::GNA => "GNA".to_string(),
-                DeviceType::Other(s) => s.to_string(),
-            })
-            .collect())
+        device_names(&self.core)
     }
 
     /// Top-level: separate a full stereo track into a named **StemSet**. `on_progress` is
@@ -156,9 +187,9 @@ impl Demucs {
         };
 
         // De-normalize.
-        for s in 0..NS {
-            for c in 0..NC {
-                for v in sources[s][c].iter_mut() {
+        for src in sources.iter_mut().take(NS) {
+            for ch in src.iter_mut().take(NC) {
+                for v in ch.iter_mut() {
                     *v = *v * ref_std + ref_mean;
                 }
             }
@@ -212,9 +243,9 @@ impl Demucs {
         }
 
         let inv = 1.0 / shifts as f32;
-        for s in 0..NS {
-            for c in 0..NC {
-                for v in accum[s][c].iter_mut() {
+        for src in accum.iter_mut().take(NS) {
+            for ch in src.iter_mut().take(NC) {
+                for v in ch.iter_mut() {
                     *v *= inv;
                 }
             }
@@ -264,10 +295,10 @@ impl Demucs {
             on_seg();
         }
 
-        for s in 0..NS {
-            for c in 0..NC {
+        for src in out.iter_mut().take(NS) {
+            for ch in src.iter_mut().take(NC) {
                 for i in 0..length {
-                    out[s][c][i] /= sum_weight[i].max(1e-12);
+                    ch[i] /= sum_weight[i].max(1e-12);
                 }
             }
         }
@@ -331,11 +362,15 @@ impl Demucs {
         }
 
         // ---- inference ----
-        let mut tx =
-            Tensor::new(ElementType::F32, &Shape::new(&[1, C4 as i64, FR as i64, T as i64])?)?;
+        let mut tx = Tensor::new(
+            ElementType::F32,
+            &Shape::new(&[1, C4 as i64, FR as i64, T as i64])?,
+        )?;
         tx.get_data_mut::<f32>()?.copy_from_slice(&xin);
-        let mut txt =
-            Tensor::new(ElementType::F32, &Shape::new(&[1, NC as i64, SEGMENT as i64])?)?;
+        let mut txt = Tensor::new(
+            ElementType::F32,
+            &Shape::new(&[1, NC as i64, SEGMENT as i64])?,
+        )?;
         txt.get_data_mut::<f32>()?.copy_from_slice(&xt);
         self.req.set_tensor("x", &tx)?;
         self.req.set_tensor("xt", &txt)?;
@@ -363,7 +398,8 @@ impl Demucs {
             for c in 0..NC {
                 for f in 0..FR {
                     for t in 0..T {
-                        let re = x_out[s * (C4 * FR * T) + (c * 2) * (FR * T) + f * T + t] * xin_std
+                        let re = x_out[s * (C4 * FR * T) + (c * 2) * (FR * T) + f * T + t]
+                            * xin_std
                             + xin_mean;
                         let im = x_out[s * (C4 * FR * T) + (c * 2 + 1) * (FR * T) + f * T + t]
                             * xin_std
@@ -408,7 +444,7 @@ fn triangle_weight() -> Vec<f32> {
 fn pad_zeros(x: &[f32], left: usize, right: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; left];
     out.extend_from_slice(x);
-    out.extend(std::iter::repeat(0.0f32).take(right));
+    out.extend(std::iter::repeat_n(0.0f32, right));
     out
 }
 
@@ -428,7 +464,7 @@ fn padded_segment(mix: &ChanStereo, off: usize, chunk_length: usize, valid: usiz
     for c in 0..NC {
         out[c].resize(pad_left, 0.0);
         out[c].extend_from_slice(&mix[c][correct_start as usize..correct_end as usize]);
-        out[c].extend(std::iter::repeat(0.0f32).take(pad_right));
+        out[c].extend(std::iter::repeat_n(0.0f32, pad_right));
         debug_assert_eq!(out[c].len(), valid);
     }
     out
@@ -535,5 +571,28 @@ mod tests {
     fn padded_segment_pads_right_at_track_end() {
         let out = padded_segment(&stereo10(), 6, 4, 6);
         assert_eq!(out[0], vec![5.0, 6.0, 7.0, 8.0, 9.0, 0.0]);
+    }
+
+    #[test]
+    fn select_device_auto_prefers_gpu() {
+        let avail = vec!["CPU".to_string(), "GPU".to_string()];
+        assert_eq!(select_device("AUTO", &avail), "GPU");
+
+        let avail_dot = vec!["CPU".to_string(), "GPU.0".to_string()];
+        assert_eq!(select_device("auto", &avail_dot), "GPU");
+    }
+
+    #[test]
+    fn select_device_auto_falls_back_to_cpu() {
+        let avail = vec!["CPU".to_string()];
+        assert_eq!(select_device("AUTO", &avail), "CPU");
+        assert_eq!(select_device("auto", &[]), "CPU");
+    }
+
+    #[test]
+    fn select_device_explicit_is_strict() {
+        let avail = vec!["CPU".to_string()];
+        assert_eq!(select_device("GPU", &avail), "GPU");
+        assert_eq!(select_device("NPU", &["CPU".into(), "GPU".into()]), "NPU");
     }
 }

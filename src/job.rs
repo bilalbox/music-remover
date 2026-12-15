@@ -3,14 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::demucs::{self, Demucs};
 use crate::media::{self, RemuxOpts};
-use crate::plan::{AudioCodec, Container, Mode, Plan};
-use crate::stems::{Keep, StemLevels, SAMPLE_RATE};
+use crate::plan::{self, AudioCodec, Container, Mode, Plan};
+use crate::stems::{Keep, SAMPLE_RATE, StemLevels};
 
 /// What a Job operates on — parsed at the CLI edge.
+#[derive(Clone, Debug)]
 pub enum Input {
     Url(String),
     Path(PathBuf),
@@ -24,15 +25,22 @@ impl Input {
             Input::Path(PathBuf::from(s))
         }
     }
+
+    pub fn display(&self) -> String {
+        match self {
+            Input::Url(u) => u.clone(),
+            Input::Path(p) => p.display().to_string(),
+        }
+    }
 }
 
-pub struct JobSpec {
-    pub input: Input,
+pub struct BatchSpec {
+    pub inputs: Vec<Input>,
     pub mode: Mode,
     pub keep: Keep,
-    pub audio_format: String,
+    pub audio_format: Option<String>,
     /// Video mux container (`mp4` / `webm`). Ignored for audio-only output.
-    pub container: Container,
+    pub container: Option<Container>,
     /// Lossy codec for video remux. `None` picks the container default (AAC for mp4, Opus for webm).
     pub audio_codec: Option<AudioCodec>,
     /// Target bitrate for lossy audio (`192k`, `128k`, …).
@@ -43,6 +51,11 @@ pub struct JobSpec {
     pub model: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub keep_temp: bool,
+}
+
+pub struct BatchSummary {
+    pub outputs: Vec<PathBuf>,
+    pub failures: Vec<(String, anyhow::Error)>,
 }
 
 pub enum Progress {
@@ -68,7 +81,15 @@ pub enum Progress {
     KeepingTemp(PathBuf),
 }
 
-pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+pub fn run_batch(
+    spec: BatchSpec,
+    on_item_start: &mut dyn FnMut(usize, usize, &Input),
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<BatchSummary> {
+    if spec.inputs.is_empty() {
+        bail!("no inputs provided");
+    }
+
     let model_dir = spec.model.clone().unwrap_or_else(default_model_dir);
     if !model_dir.join(demucs::MODEL_XML).exists() {
         bail!(
@@ -77,9 +98,69 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
         );
     }
 
-    let mut work = TempDir::new()?;
+    let output_dir = plan::resolve_output_dir(spec.output.as_deref(), spec.inputs.len())?;
+    if let Some(ref dir) = output_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating output directory {}", dir.display()))?;
+    }
 
-    let (media_path, title, is_url) = match &spec.input {
+    let cache_str = spec
+        .cache_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let t_model = Instant::now();
+    let mut model = Demucs::new(
+        &model_dir.to_string_lossy(),
+        &spec.device,
+        cache_str.as_deref(),
+    )
+    .context("initializing OpenVINO model")?;
+    on_progress(Progress::ModelReady {
+        device: model.device().to_string(),
+        elapsed_secs: t_model.elapsed().as_secs_f32(),
+        devices: model.available_devices()?,
+        cache: cache_str.as_deref().unwrap_or("off").to_string(),
+    });
+
+    let total = spec.inputs.len();
+    let explicit_single_output = if total == 1 {
+        spec.output.clone()
+    } else {
+        None
+    };
+
+    let mut outputs = Vec::new();
+    let mut failures = Vec::new();
+    for (idx, input) in spec.inputs.iter().enumerate() {
+        on_item_start(idx, total, input);
+        match run_one(
+            &mut model,
+            input,
+            &spec,
+            output_dir.as_deref(),
+            explicit_single_output.clone(),
+            on_progress,
+        ) {
+            Ok(out_path) => outputs.push(out_path),
+            Err(err) => failures.push((input.display(), err)),
+        }
+    }
+
+    Ok(BatchSummary { outputs, failures })
+}
+
+fn run_one(
+    model: &mut Demucs,
+    input: &Input,
+    spec: &BatchSpec,
+    output_dir: Option<&Path>,
+    explicit_output: Option<PathBuf>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<PathBuf> {
+    let work = create_work_dir()?;
+
+    let (media_path, title, is_url) = match input {
         Input::Url(url) => {
             on_progress(Progress::Fetching { url: url.clone() });
             let (title, path) = media::fetch(url, spec.mode.wants_video_fetch(), work.path())
@@ -99,7 +180,9 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
     };
 
     let source_has_video = media::has_video_stream(&media_path)?;
-    let default_dir = if is_url {
+    let default_dir = if let Some(dir) = output_dir {
+        dir.to_path_buf()
+    } else if is_url {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     } else {
         media_path
@@ -110,50 +193,19 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
     let plan = Plan::resolve(
         spec.mode,
         spec.keep,
-        &spec.audio_format,
+        spec.audio_format.as_deref(),
         spec.container,
-        spec.output.clone(),
+        explicit_output,
         source_has_video,
         &title,
         &default_dir,
     )?;
     let audio_codec = spec
         .audio_codec
-        .unwrap_or_else(|| spec.container.default_codec());
+        .unwrap_or_else(|| plan.container.default_codec());
 
-    // Decode and load the model concurrently — independent costs.
     let t_decode = Instant::now();
-    let decode_handle = std::thread::spawn({
-        let media_path = media_path.clone();
-        move || media::decode(&media_path)
-    });
-
-    let cache_str = spec
-        .cache_dir
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-
-    let t_model = Instant::now();
-    let mut model = Demucs::new(
-        &model_dir.to_string_lossy(),
-        &spec.device,
-        cache_str.as_deref(),
-    )
-    .context("initializing OpenVINO model")?;
-    on_progress(Progress::ModelReady {
-        device: spec.device.clone(),
-        elapsed_secs: t_model.elapsed().as_secs_f32(),
-        devices: model.available_devices()?,
-        cache: cache_str
-            .as_deref()
-            .unwrap_or("off")
-            .to_string(),
-    });
-
-    let audio = decode_handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("audio-decode thread panicked"))?
-        .context("decoding audio with ffmpeg")?;
+    let audio = media::decode(&media_path).context("decoding audio with ffmpeg")?;
     let audio_secs = audio.len() as f32 / SAMPLE_RATE as f32;
     on_progress(Progress::Decoded {
         audio_secs,
@@ -176,8 +228,7 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
     if spec.keep_temp {
         media::write_wav(&work.path().join("music.wav"), &stems.music)
             .context("writing music stem")?;
-        media::write_wav(&work.path().join("sfx.wav"), &stems.sfx)
-            .context("writing sfx stem")?;
+        media::write_wav(&work.path().join("sfx.wav"), &stems.sfx).context("writing sfx stem")?;
         media::write_wav(&work.path().join("speech.wav"), &stems.speech)
             .context("writing speech stem")?;
     }
@@ -190,20 +241,25 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
             &kept,
             &plan.out_path,
             &RemuxOpts {
-                container: spec.container,
+                container: plan.container,
                 codec: audio_codec,
                 bitrate: &spec.audio_bitrate,
             },
         )
         .context("remuxing video")?;
     } else {
-        media::encode(&kept, &plan.out_path, &spec.audio_format, &spec.audio_bitrate)
-            .context("encoding audio")?;
+        media::encode(
+            &kept,
+            &plan.out_path,
+            &plan.audio_format,
+            &spec.audio_bitrate,
+        )
+        .context("encoding audio")?;
     }
 
     if spec.keep_temp {
-        on_progress(Progress::KeepingTemp(work.path().to_path_buf()));
-        work.keep();
+        let kept_dir = work.keep();
+        on_progress(Progress::KeepingTemp(kept_dir));
     }
 
     Ok(plan.out_path)
@@ -212,12 +268,12 @@ pub fn run(spec: JobSpec, on_progress: &mut dyn FnMut(Progress)) -> Result<PathB
 /// Look for the model next to the executable first (portable package), then fall back
 /// to the build-time project dir (dev runs via `cargo run`).
 fn default_model_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("models").join("htdemucs_dnr");
-            if p.join(demucs::MODEL_XML).exists() {
-                return p;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("models").join("htdemucs_dnr");
+        if p.join(demucs::MODEL_XML).exists() {
+            return p;
         }
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -225,34 +281,34 @@ fn default_model_dir() -> PathBuf {
         .join("htdemucs_dnr")
 }
 
-struct TempDir {
-    path: PathBuf,
-    keep: bool,
+fn create_work_dir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("music-remover-")
+        .tempdir()
+        .context("creating temporary work directory")
 }
 
-impl TempDir {
-    fn new() -> Result<Self> {
-        let p = std::env::temp_dir().join(format!("music-remover-{}", std::process::id()));
-        std::fs::create_dir_all(&p)?;
-        Ok(Self {
-            path: p,
-            keep: false,
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_dirs_are_unique_and_cleaned_on_drop() {
+        let a = create_work_dir().unwrap();
+        let b = create_work_dir().unwrap();
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().exists());
+        assert!(b.path().exists());
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists());
     }
 
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn keep(&mut self) {
-        self.keep = true;
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
+    #[test]
+    fn work_dir_keep_preserves_directory() {
+        let d = create_work_dir().unwrap();
+        let kept = d.keep();
+        assert!(kept.exists());
+        let _ = std::fs::remove_dir_all(&kept);
     }
 }

@@ -33,7 +33,15 @@ impl Stft {
         let mut planner = FftPlanner::<f32>::new();
         let fwd = planner.plan_fft_forward(n_fft);
         let inv = planner.plan_fft_inverse(n_fft);
-        Self { n_fft, hop, window, fwd, inv, full_scratch: Vec::new(), wsum_scratch: Vec::new() }
+        Self {
+            n_fft,
+            hop,
+            window,
+            fwd,
+            inv,
+            full_scratch: Vec::new(),
+            wsum_scratch: Vec::new(),
+        }
     }
 
     pub fn n_freq(&self) -> usize {
@@ -124,7 +132,10 @@ mod tests {
         let x = [10.0, 20.0, 30.0, 40.0, 50.0];
         // left=2 -> x[2], x[1]; right=2 -> x[3], x[2]
         let p = reflect_pad(&x, 2, 2);
-        assert_eq!(p, vec![30.0, 20.0, 10.0, 20.0, 30.0, 40.0, 50.0, 40.0, 30.0]);
+        assert_eq!(
+            p,
+            vec![30.0, 20.0, 10.0, 20.0, 30.0, 40.0, 50.0, 40.0, 30.0]
+        );
     }
 
     #[test]
@@ -152,6 +163,9 @@ mod tests {
         for i in edge..len - edge {
             max_err = max_err.max((x[i] - y[i]).abs());
         }
-        assert!(max_err < 1e-3, "max reconstruction error {max_err} too large");
+        assert!(
+            max_err < 1e-3,
+            "max reconstruction error {max_err} too large"
+        );
     }
 }

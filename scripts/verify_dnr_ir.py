@@ -1,5 +1,6 @@
 """Compare one DnR segment through the OpenVINO IR against PyTorch HTDemucs.forward."""
 
+import argparse
 from pathlib import Path
 
 import demucs_infer  # noqa: F401
@@ -11,12 +12,23 @@ from demucs.states import load_model
 from export_htdemucs_dnr import SEGMENT, StrippedHTDemucs, reconstruct
 
 ROOT = Path(__file__).resolve().parents[1]
-XML = ROOT / "models" / "htdemucs_dnr" / "htdemucs_fwd.xml"
-CKPT = Path(r"C:\Users\bilal\AppData\Local\Temp\bandit-plus\htdemucs-dnr\models\97d170e1-dbb4db15.th")
 
 
 def main() -> None:
-    model = load_model(str(CKPT)).eval()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=ROOT / "models" / "htdemucs_dnr" / "97d170e1-dbb4db15.th",
+    )
+    parser.add_argument(
+        "--xml",
+        type=Path,
+        default=ROOT / "models" / "htdemucs_dnr" / "htdemucs_fwd.xml",
+    )
+    args = parser.parse_args()
+
+    model = load_model(str(args.checkpoint)).eval()
     stripped = StrippedHTDemucs(model).eval()
     g = torch.Generator().manual_seed(1)
     mix = torch.randn(1, 2, SEGMENT, generator=g)
@@ -32,7 +44,7 @@ def main() -> None:
         xt = (mix - meant) / (1e-5 + stdt)
 
     core = ov.Core()
-    compiled = core.compile_model(str(XML), "CPU")
+    compiled = core.compile_model(str(args.xml), "CPU")
     print("inputs", [(i.any_name, i.shape) for i in compiled.inputs])
     print("outputs", [(o.any_name, o.shape) for o in compiled.outputs])
     res = compiled([x.numpy(), xt.numpy()])

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::ValueEnum;
 
 use crate::stems::Keep;
@@ -72,17 +72,20 @@ impl AudioCodec {
 pub struct Plan {
     pub out_video: bool,
     pub out_path: PathBuf,
+    pub audio_format: String,
+    pub container: Container,
 }
 
 impl Plan {
     /// `dir` is where a derived output path should land — the caller resolves that (the
     /// source file's parent for local input, the current directory for a URL fetch) since
     /// it's the one impure step; everything else here is a plain decision over its inputs.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         mode: Mode,
         keep: Keep,
-        audio_format: &str,
-        container: Container,
+        audio_format: Option<&str>,
+        container: Option<Container>,
         explicit_output: Option<PathBuf>,
         source_has_video: bool,
         title: &str,
@@ -99,6 +102,33 @@ impl Plan {
             Mode::Auto => source_has_video,
         };
 
+        let resolved_audio_format = match audio_format {
+            Some(f) => f.to_string(),
+            None if !out_video => explicit_output
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "wav".to_string()),
+            None => "wav".to_string(),
+        };
+
+        let resolved_container = match container {
+            Some(c) => c,
+            None if out_video => match explicit_output
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("webm") => Container::Webm,
+                _ => Container::Mp4,
+            },
+            None => Container::Mp4,
+        };
+
         let out_path = explicit_output.unwrap_or_else(|| {
             let suffix = match keep {
                 Keep::Soundtrack => "nomusic",
@@ -106,14 +136,43 @@ impl Plan {
                 Keep::Music => "music",
             };
             let ext = if out_video {
-                container.ext().to_string()
+                resolved_container.ext().to_string()
             } else {
-                audio_format.to_string()
+                resolved_audio_format.clone()
             };
             dir.join(format!("{}.{suffix}.{ext}", sanitize(title)))
         });
 
-        Ok(Self { out_video, out_path })
+        Ok(Self {
+            out_video,
+            out_path,
+            audio_format: resolved_audio_format,
+            container: resolved_container,
+        })
+    }
+}
+
+/// Validate `-o / --output` when processing multiple inputs. Returns `Ok(None)` for
+/// single-input runs (handled directly by `Plan::resolve`), or `Ok(Some(dir))` for
+/// multi-input runs when `-o` names a directory.
+pub fn resolve_output_dir(
+    explicit_output: Option<&Path>,
+    input_count: usize,
+) -> Result<Option<PathBuf>> {
+    if input_count <= 1 {
+        return Ok(None);
+    }
+    let Some(p) = explicit_output else {
+        return Ok(None);
+    };
+    let raw = p.to_string_lossy();
+    if p.is_dir() || raw.ends_with(['/', '\\']) || (!p.exists() && p.extension().is_none()) {
+        Ok(Some(p.to_path_buf()))
+    } else {
+        bail!(
+            "-o must be a directory when processing multiple inputs: {}",
+            p.display()
+        );
     }
 }
 
@@ -129,11 +188,7 @@ pub fn sanitize(name: &str) -> String {
         })
         .collect();
     let s = s.trim().trim_matches('.').to_string();
-    if s.is_empty() {
-        "output".into()
-    } else {
-        s
-    }
+    if s.is_empty() { "output".into() } else { s }
 }
 
 #[cfg(test)]
@@ -145,8 +200,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Auto,
             Keep::Soundtrack,
-            "wav",
-            Container::Mp4,
+            None,
+            None,
             None,
             true,
             "Song",
@@ -159,8 +214,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Auto,
             Keep::Soundtrack,
-            "wav",
-            Container::Mp4,
+            None,
+            None,
             None,
             false,
             "Song",
@@ -176,8 +231,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Auto,
             Keep::Soundtrack,
-            "wav",
-            Container::Webm,
+            None,
+            Some(Container::Webm),
             None,
             true,
             "Song",
@@ -192,8 +247,8 @@ mod tests {
         let err = Plan::resolve(
             Mode::Video,
             Keep::Soundtrack,
-            "wav",
-            Container::Mp4,
+            None,
+            None,
             None,
             false,
             "Song",
@@ -207,8 +262,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Audio,
             Keep::Music,
-            "mp3",
-            Container::Mp4,
+            Some("mp3"),
+            None,
             None,
             true,
             "Song",
@@ -220,8 +275,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Audio,
             Keep::Speech,
-            "wav",
-            Container::Mp4,
+            None,
+            None,
             None,
             false,
             "Song",
@@ -234,8 +289,8 @@ mod tests {
         let p = Plan::resolve(
             Mode::Audio,
             Keep::Soundtrack,
-            "wav",
-            Container::Mp4,
+            None,
+            None,
             Some(explicit.clone()),
             true,
             "Song",
@@ -243,6 +298,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.out_path, explicit);
+    }
+
+    #[test]
+    fn infer_audio_format_from_explicit_output() {
+        let p = Plan::resolve(
+            Mode::Audio,
+            Keep::Soundtrack,
+            None,
+            None,
+            Some(PathBuf::from("/custom/cleaned.mp3")),
+            false,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.audio_format, "mp3");
+
+        let p = Plan::resolve(
+            Mode::Audio,
+            Keep::Soundtrack,
+            None,
+            None,
+            Some(PathBuf::from("/custom/cleaned.FLAC")),
+            false,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.audio_format, "flac");
+
+        let p = Plan::resolve(
+            Mode::Audio,
+            Keep::Soundtrack,
+            None,
+            None,
+            Some(PathBuf::from("/custom/noext")),
+            false,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.audio_format, "wav");
+    }
+
+    #[test]
+    fn infer_container_from_explicit_output() {
+        let p = Plan::resolve(
+            Mode::Auto,
+            Keep::Soundtrack,
+            None,
+            None,
+            Some(PathBuf::from("/custom/out.webm")),
+            true,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.container, Container::Webm);
+
+        let p = Plan::resolve(
+            Mode::Auto,
+            Keep::Soundtrack,
+            None,
+            None,
+            Some(PathBuf::from("/custom/out.mp4")),
+            true,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.container, Container::Mp4);
+    }
+
+    #[test]
+    fn explicit_flag_overrides_output_extension() {
+        let p = Plan::resolve(
+            Mode::Audio,
+            Keep::Soundtrack,
+            Some("flac"),
+            None,
+            Some(PathBuf::from("/custom/out.dat")),
+            false,
+            "Song",
+            Path::new("/out"),
+        )
+        .unwrap();
+        assert_eq!(p.audio_format, "flac");
+    }
+
+    #[test]
+    fn resolve_output_dir_rejects_file_path_for_multiple_inputs() {
+        let err = resolve_output_dir(Some(Path::new("/tmp/out.mp3")), 2);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn resolve_output_dir_accepts_dir_for_multiple_inputs() {
+        let dir = resolve_output_dir(Some(Path::new("/tmp/cleaned")), 2).unwrap();
+        assert_eq!(dir, Some(PathBuf::from("/tmp/cleaned")));
+
+        let single = resolve_output_dir(Some(Path::new("/tmp/out.mp3")), 1).unwrap();
+        assert_eq!(single, None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ ln -sf "$root/target/release/music-remover" "$bindir/music-remover"
 
 echo ">> linked $bindir/music-remover -> $root/target/release/music-remover"
 case ":$PATH:" in
-    *":$bindir:"*) echo ">> music-remover is ready: music-remover --device CPU <input>" ;;
+    *":$bindir:"*) echo ">> music-remover is ready: music-remover <input>" ;;
     *) echo ">> $bindir is not on your PATH — add it to your shell rc, e.g.:"
        echo "   export PATH=\"$bindir:\$PATH\"" ;;
 esac

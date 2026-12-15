@@ -1,5 +1,5 @@
 [package]
-name = "music-remover-poc"
+name = "music-remover"
 version = "0.1.0"
 edition = "2024"
 
@@ -13,6 +13,10 @@ anyhow = "1"
 rustfft = "6"
 num-complex = "0.4"
 clap = { version = "4", features = ["derive"] }
+tempfile = "3.15"
+
+[features]
+runtime-linking = ["openvino/runtime-linking"]
 
 [profile.release]
 opt-level = 3

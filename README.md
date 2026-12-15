@@ -35,6 +35,10 @@ itself is nearly silent, the tool says so — a second pass will not remove more
 
 # better quality (slower): more shifts
 .\music-remover.ps1 .\clip.mp4 --shifts 5
+
+# batch multiple files into a directory, or a YouTube playlist
+.\music-remover.ps1 .\a.mp4 .\b.mp4 -o .\cleaned\
+.\music-remover.ps1 "https://www.youtube.com/playlist?list=<id>" --playlist-items 1-5
 ```
 
 ### Options
@@ -43,15 +47,18 @@ itself is nearly silent, the tool says so — a second pass will not remove more
 |------|---------|---------|
 | `--mode` | `auto` | `auto` (video if source has video, else audio), `video`, `audio` |
 | `--keep` | `soundtrack` | `soundtrack` (speech + effects), `speech`, or `music` |
-| `--audio-format` | `wav` | output audio format when not producing video (`wav`, `mp3`, `m4a`, `flac`, `opus`) |
-| `--container` | `mp4` | video mux: `mp4` or `webm` (video stream is copied; source codec must fit the container) |
+| `--audio-format` | `wav` (or from `-o`) | output audio format when not producing video (`wav`, `mp3`, `m4a`, `flac`, `opus`) |
+| `--container` | `mp4` (or from `-o`) | video mux: `mp4` or `webm` (video stream is copied; source codec must fit the container) |
 | `--audio-codec` | from container | remux codec: `aac` (mp4 default) or `opus` (webm default) |
 | `--audio-bitrate` | `192k` | lossy audio bitrate for remux and for mp3/m4a/opus/ogg/webm encode |
-| `--device` | `GPU` | `GPU` (Arc), `CPU`, or `NPU` |
+| `--device` | `AUTO` | `AUTO` (Intel GPU if available, else CPU), `GPU`, `CPU`, or `NPU` |
 | `--shifts` | `1` | Demucs shifts; higher = slightly better, proportionally slower |
-| `-o, --output` | derived | explicit output path |
+| `-o, --output` | derived | explicit output file (single input) or output directory (multiple inputs) |
 | `--model` | bundled | path to the `htdemucs_dnr` model dir |
 | `--keep-temp` | off | keep the downloaded/intermediate files (`music.wav`, `sfx.wav`, `speech.wav`) |
+| `--playlist` | off | expand playlist even on `watch?v=...&list=...` URLs |
+| `--no-playlist` | off | download only a single video even for `/playlist?list=...` URLs |
+| `--playlist-items` | all | subset of playlist items to process (forwarded to `yt-dlp --playlist-items`) |
 
 Cleaned audio is fed to ffmpeg as float PCM (no 16-bit WAV round-trip) for remux and lossy encode. `--keep-temp` stem dumps and `--audio-format wav` still write 16-bit WAV.
 
@@ -94,12 +101,10 @@ sudo pacman -S ffmpeg yt-dlp openvino
 
 cargo build --release
 
-./target/release/music-remover clip.mp4 --device CPU
+./target/release/music-remover clip.mp4
 ```
 
-There's no run wrapper — pass `--device CPU` explicitly each time (the compiled-in default
-is `GPU`, for the Windows/Arc-GPU build). CPU speed scales with the file and the core
-count; the 7.5× figure above is one 25 s clip on this machine.
+`--device` defaults to `AUTO`, which selects `CPU` automatically when no Intel GPU is present (pass `--device CPU` or `--device GPU` to override). CPU speed scales with the file and the core count; the 7.5× figure above is one 25 s clip on this machine.
 
 ## Standalone / portable build
 
